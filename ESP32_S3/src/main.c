@@ -85,7 +85,7 @@ void on_g29_state_changed(g29_state_t state) {
             break;
             
         case G29_STATE_NATIVE_READY:
-            g29_set_range(540);
+            g29_set_range(270);
             simulated_ffb_init();
             current_system_state = STATE_SYS_ACTIVE;
             break;

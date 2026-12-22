@@ -53,11 +53,11 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.1
+    version: 6.1.0
 direct_dependencies:
 - espressif/led_strip
 - espressif/usb
 - espressif/usb_host_hid
 manifest_hash: 47d259405129c64df11a386f64b3659c65c60f288eacc81bb2cf0781871de0ca
 target: esp32s3
-version: 2.0.0
+version: 3.0.0
