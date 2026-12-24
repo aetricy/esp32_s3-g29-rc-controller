@@ -21,12 +21,13 @@ void send_telemetry_to_car(const car_drive_packet_t *telemetry);
  * @param car_id Vehicle index between 0 and (CAR_MAX_COUNT - 1)
  * @return true if successful
  */
-bool esp_now_sender_set_active_car(uint8_t car_id);
+bool esp_now_sender_set_active_car(uint8_t car_id, const uint8_t mac[6]);
 
 /**
  * @brief Returns current active vehicle ID (0-4).
  */
 uint8_t esp_now_sender_get_active_car(void);
+void esp_now_sender_get_active_car_mac(uint8_t out_mac[6]);
 
 /**
  * @brief Returns whether the target vehicle is RF-linked (online).

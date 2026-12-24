@@ -3,19 +3,8 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_err.h"
 #include "g29_config.h"
-
-// 7 Configuration Menus (Indicated via G29 Shift LEDs)
-typedef enum {
-    CFG_MENU_ST_EPA = 0,    // LED 1 (Green 1) : Steering EPA (Left / Right / Dual Rate)
-    CFG_MENU_ST_CURVE,      // LED 2 (Green 2) : Steering Curve / Expo (0: Linear, 1: Mild Expo, 2: Aggressive Expo)
-    CFG_MENU_TH_EPA,        // LED 3 (Yellow 1) : Throttle & Brake EPA (Forward / Backward Max Power)
-    CFG_MENU_TH_CURVE,      // LED 4 (Yellow 2) : Throttle Curve / Expo (0: Linear, 1: Soft Launch Expo, 2: Aggressive Expo)
-    CFG_MENU_ST_TRIM,       // LED 5 (Red)      : Steering Sub-Trim (Center Fine Adjustment)
-    CFG_MENU_GYRO_GAIN,     // LED 1+5 (Green 1 + Red) : Drift Gyro Gain (0% - 100%, GPIO 0 PWM)
-    CFG_MENU_CAR_SELECT,    // LED 2+3+4 (Middle 3 LEDs) : Vehicle Profile Select (Cars 1 - 5)
-    CFG_MENU_COUNT
-} cfg_menu_t;
 
 /**
  * @brief Initializes the config controller, loading persistent settings from NVS.
@@ -23,7 +12,7 @@ typedef enum {
 void config_control_init(void);
 
 /**
- * @brief Selects active vehicle, persists to NVS, and loads corresponding settings.
+ * @brief Selects the active vehicle and applies its cached profile.
  * @param car_id Vehicle index between 0 and 4
  * @return true if successful
  */
@@ -33,6 +22,18 @@ bool config_control_select_car(uint8_t car_id);
  * @brief Returns current active vehicle index (0-4).
  */
 uint8_t config_control_get_active_car_id(void);
+
+uint8_t config_control_get_edit_car_id(void);
+esp_err_t config_control_get_profile(uint8_t car_id, car_config_packet_t *out_config, uint8_t out_mac[6]);
+esp_err_t config_control_select_edit_car(uint8_t car_id);
+esp_err_t config_control_update_profile_config(
+    uint8_t car_id,
+    const car_config_packet_t *new_config,
+    bool *active_config_changed,
+    car_config_packet_t *out_active_config);
+esp_err_t config_control_update_profile_mac(uint8_t car_id, const uint8_t mac[6]);
+esp_err_t config_control_activate_car(uint8_t car_id);
+void config_control_poll(void);
 
 /**
  * @brief Checks if Dev Mode is currently active.
@@ -45,12 +46,10 @@ bool config_control_is_dev_mode(void);
 void config_control_set_dev_mode(bool enable);
 
 /**
- * @brief Processes G29 telemetry, captures button combos, and updates LEDs/configs.
+ * @brief Processes Dev Mode toggle and normal-mode G29 shortcuts.
  * @param telemetry Real-time G29 telemetry
- * @param out_config_packet Populated with new config if settings changed
- * @return true if config changed and needs ESP-NOW transmission
  */
-bool config_control_process(const g29_telemetry_t *telemetry, car_config_packet_t *out_config_packet);
+void config_control_process(const g29_telemetry_t *telemetry);
 
 /**
  * @brief Returns pointer to current active configuration.
@@ -58,7 +57,7 @@ bool config_control_process(const g29_telemetry_t *telemetry, car_config_packet_
 const car_config_packet_t* config_control_get_active_config(void);
 
 /**
- * @brief Persists active configuration to S3 NVS (protected with memcmp).
+ * @brief Persists all pending profile, MAC, and active-vehicle changes to NVS.
  */
 bool config_control_save_to_nvs(void);
 

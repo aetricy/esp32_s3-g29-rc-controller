@@ -4,3 +4,4 @@
 build/
 .DS_Store
 *.pyc
+ESP32_S3/lib/config/ap_credentials.h

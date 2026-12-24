@@ -90,9 +90,9 @@ void app_main(void) {
             printf("[SYSTEM] NEW CONFIGURATION APPLIED TO RAM (Flash pending)!\n");
         }
 
-        // Auto-save to NVS after 5s inactivity (safeguard against power-down during Dev Mode)
-        if (config_dirty && ((xTaskGetTickCount() - last_config_rx_time) > pdMS_TO_TICKS(5000))) {
-            printf("[NVS] Auto-saving settings to NVS after 5s inactivity...\n");
+        // Auto-save after a quiet period to avoid flash wear during phone adjustments.
+        if (config_dirty && ((xTaskGetTickCount() - last_config_rx_time) > pdMS_TO_TICKS(60000))) {
+            printf("[NVS] Auto-saving settings to NVS after 60s inactivity...\n");
             save_config_to_nvs(get_current_config());
             config_dirty = false;
         }

@@ -17,6 +17,7 @@
 #include "led_ui_on_g29.h"
 #include "config_control.h"
 #include "simulated_ffb.h"
+#include "phone_config_server.h"
 
 static const char *TAG = "MAIN_APP";
 
@@ -37,18 +38,110 @@ SemaphoreHandle_t car_feedback_mutex;
 QueueHandle_t g29_input_queue;
 QueueHandle_t espnow_tx_queue; 
 TimerHandle_t sleep_timer;
+static QueueHandle_t phone_config_request_queue;
+static QueueHandle_t phone_config_response_queue;
 
 const int64_t INACTIVITY_TIMEOUT_US = INACTIVITY_TIMEOUT_us; 
 
 static uint8_t global_packet_counter = 0;
+static bool pending_config_tx = false;
+static car_config_packet_t pending_config;
 
 // ==========================================
 // HELPER FUNCTIONS
 // ==========================================
 
 void sleep_timer_callback(TimerHandle_t xTimer) {
+    if (config_control_is_dev_mode()) return;
     ESP_LOGW(TAG, "30 seconds inactivity! Entering sleep mode...");
     current_system_state = STATE_SLEEP; 
+}
+
+static void fill_phone_config_response(phone_config_response_t *response) {
+    response->dev_mode_active = config_control_is_dev_mode();
+    response->active_profile_id = config_control_get_active_car_id();
+    response->editing_profile_id = config_control_get_edit_car_id();
+    response->radio_target_id = esp_now_sender_get_active_car();
+    esp_now_sender_get_active_car_mac(response->radio_target_mac);
+    for (uint8_t i = 0; i < CAR_MAX_COUNT; i++) {
+        esp_err_t err = config_control_get_profile(
+            i, &response->profiles[i], response->profile_macs[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Could not read phone configuration profile %u: %s",
+                     i + 1, esp_err_to_name(err));
+        }
+    }
+}
+
+static void process_phone_config_requests(void) {
+    if (phone_config_request_queue == NULL || phone_config_response_queue == NULL) return;
+
+    phone_config_request_t request;
+    while (xQueueReceive(phone_config_request_queue, &request, 0) == pdTRUE) {
+        phone_config_response_t response = {
+            .request_id = request.request_id,
+            .status = ESP_ERR_INVALID_STATE
+        };
+
+        if (config_control_is_dev_mode()) {
+            switch (request.type) {
+                case PHONE_CONFIG_REQUEST_GET_STATE:
+                    response.status = ESP_OK;
+                    break;
+
+                case PHONE_CONFIG_REQUEST_SELECT_PROFILE:
+                    response.status = config_control_select_edit_car(request.profile_id);
+                    break;
+
+                case PHONE_CONFIG_REQUEST_UPDATE_CONFIG: {
+                    bool active_changed = false;
+                    car_config_packet_t updated_config;
+                    response.status = config_control_update_profile_config(
+                        request.profile_id, &request.config, &active_changed, &updated_config);
+                    if (response.status == ESP_OK && active_changed) {
+                        pending_config = updated_config;
+                        pending_config_tx = true;
+                    }
+                    break;
+                }
+
+                case PHONE_CONFIG_REQUEST_UPDATE_MAC:
+                    response.status = config_control_update_profile_mac(
+                        request.profile_id, request.mac);
+                    break;
+
+                case PHONE_CONFIG_REQUEST_ACTIVATE_PROFILE:
+                    response.status = config_control_activate_car(request.profile_id);
+                    if (response.status == ESP_OK) {
+                        pending_config = *config_control_get_active_config();
+                        pending_config_tx = true;
+                    }
+                    break;
+
+                default:
+                    response.status = ESP_ERR_INVALID_ARG;
+                    break;
+            }
+        }
+
+        fill_phone_config_response(&response);
+        if (xQueueSend(phone_config_response_queue, &response, pdMS_TO_TICKS(100)) != pdTRUE) {
+            ESP_LOGE(TAG, "Phone configuration response queue is full.");
+        }
+    }
+
+    if (pending_config_tx && espnow_tx_queue != NULL) {
+        espnow_tx_item_t item;
+        memset(&item, 0, sizeof(item));
+        item.length = sizeof(car_config_packet_t);
+        item.payload.config = pending_config;
+        if (xQueueSend(espnow_tx_queue, &item, 0) == pdTRUE) {
+            pending_config_tx = false;
+            ESP_LOGI(TAG, "Phone configuration update queued for ESP-NOW.");
+        } else {
+            ESP_LOGW(TAG, "ESP-NOW TX queue full; phone configuration will be retried.");
+        }
+    }
 }
 
 // -------------------------------------------------------------
@@ -104,6 +197,8 @@ void Logic_Task(void *pvParameters) {
     bool sleep_command_sent = false;
     bool esp_now_started = false; // ESP-NOW initialization guard
     bool car_needs_wakeup = true;
+    bool phone_server_running = false;
+    bool phone_server_start_attempted = false;
 
 
     TickType_t xLastWakeTime = xTaskGetTickCount();
@@ -126,13 +221,9 @@ void Logic_Task(void *pvParameters) {
                     init_esp_now_sender();
                     esp_now_started = true;
 
-                    // Send initial configuration packet to C3
-                    espnow_tx_item_t init_cfg_item;
-                    memset(&init_cfg_item, 0, sizeof(espnow_tx_item_t));
-                    init_cfg_item.length = sizeof(car_config_packet_t);
-                    init_cfg_item.payload.config = *config_control_get_active_config();
-                    xQueueSend(espnow_tx_queue, &init_cfg_item, 0);
-                    ESP_LOGI(TAG, "Initial Config packet sent to car.");
+                    pending_config = *config_control_get_active_config();
+                    pending_config_tx = true;
+                    ESP_LOGI(TAG, "Initial configuration queued for delivery.");
                 }
 
                 if (car_needs_wakeup) {
@@ -161,12 +252,9 @@ void Logic_Task(void *pvParameters) {
                     wake_item.payload.command.parameter   = 0;
                     xQueueSend(espnow_tx_queue, &wake_item, 0);
 
-                    // 2. Send current active configuration packet
-                    espnow_tx_item_t cfg_item;
-                    memset(&cfg_item, 0, sizeof(espnow_tx_item_t));
-                    cfg_item.length = sizeof(car_config_packet_t);
-                    cfg_item.payload.config = *config_control_get_active_config();
-                    xQueueSend(espnow_tx_queue, &cfg_item, 0);
+                    // Retry the latest configuration after the target reports online.
+                    pending_config = *config_control_get_active_config();
+                    pending_config_tx = true;
                 }
 
                 sleep_command_sent = false;
@@ -178,24 +266,16 @@ void Logic_Task(void *pvParameters) {
                 }
 
                 if (new_data) {
-                    xTimerReset(sleep_timer, 0); 
+                    if (!config_control_is_dev_mode()) xTimerReset(sleep_timer, 0);
                     if(xSemaphoreTake(ui_data_mutex, 0) == pdTRUE) { 
                         ui_shared_telemetry = last_telemetry;
                         xSemaphoreGive(ui_data_mutex);
                     }
                 }
 
-                // --- 1. DEV MODE & CONFIG PROCESSING (G29 BUTTONS & LED UI) ---
-                car_config_packet_t updated_config;
-                if (config_control_process(&last_telemetry, &updated_config)) {
-                    espnow_tx_item_t cfg_item;
-                    memset(&cfg_item, 0, sizeof(espnow_tx_item_t));
-                    cfg_item.length = sizeof(car_config_packet_t);
-                    cfg_item.payload.config = updated_config;
-                    if (xQueueSend(espnow_tx_queue, &cfg_item, 0) == pdTRUE) {
-                        ESP_LOGI(TAG, "Updated config packet enqueued to ESP-NOW (Size: %d)", cfg_item.length);
-                    }
-                }
+                // Phone-only configuration in Dev Mode; driving packets remain active.
+                config_control_process(&last_telemetry);
+                process_phone_config_requests();
 
                 // --- 2. THROTTLE LED SYNCHRONIZATION IN DRIVING MODE ---
                 if (current_system_state == STATE_SYS_ACTIVE) {
@@ -265,6 +345,9 @@ void Logic_Task(void *pvParameters) {
             
             case STATE_USB_DISCONNECTED:
                 ESP_LOGE(TAG, "USB DISCONNECTED! Triggering emergency failsafe...");
+                if (config_control_is_dev_mode()) {
+                    config_control_set_dev_mode(false);
+                }
                 simulated_ffb_reset();
                 g29_led_ui_clear();
                 g29_led_ui_reset_throttle_cache();
@@ -289,6 +372,31 @@ void Logic_Task(void *pvParameters) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 break;
         }
+
+        bool dev_mode_active = config_control_is_dev_mode();
+        if (dev_mode_active && !phone_server_start_attempted) {
+            phone_server_start_attempted = true;
+            if (sleep_timer != NULL) xTimerStop(sleep_timer, 0);
+            esp_err_t err = phone_config_server_start(
+                phone_config_request_queue, phone_config_response_queue);
+            if (err == ESP_OK) {
+                phone_server_running = true;
+            } else {
+                ESP_LOGE(TAG, "Phone configuration AP failed to start: %s",
+                         esp_err_to_name(err));
+            }
+        } else if (!dev_mode_active) {
+            if (phone_server_running) {
+                if (phone_config_server_stop() == ESP_OK) {
+                    phone_server_running = false;
+                }
+            }
+            if (!phone_server_running && phone_server_start_attempted) {
+                phone_server_start_attempted = false;
+                if (sleep_timer != NULL) xTimerReset(sleep_timer, 0);
+            }
+        }
+        config_control_poll();
     }
 }
 void app_main(void) {
@@ -302,6 +410,11 @@ void app_main(void) {
 
     // Queue holds union packet type
     espnow_tx_queue = xQueueCreate(10, sizeof(espnow_tx_item_t)); 
+    phone_config_request_queue = xQueueCreate(4, sizeof(phone_config_request_t));
+    phone_config_response_queue = xQueueCreate(4, sizeof(phone_config_response_t));
+    if (phone_config_request_queue == NULL || phone_config_response_queue == NULL) {
+        ESP_LOGE(TAG, "Phone configuration queues could not be created; AP configuration is unavailable.");
+    }
     
     sleep_timer = xTimerCreate("Sleep_Timer", pdMS_TO_TICKS(INACTIVITY_TIMEOUT_US / 1000), pdFALSE, (void *)0, sleep_timer_callback);
 
